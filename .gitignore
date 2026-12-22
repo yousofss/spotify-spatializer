@@ -1,4 +1,5 @@
 build/
+Prototypes/
 irs.bin
 *.wav
 sweep.mov

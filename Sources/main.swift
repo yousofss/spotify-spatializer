@@ -19,20 +19,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if keepBalanceCentered { centerOutputBalance() }
         }
     }
-    private var watchedOutput = AudioObjectID(kAudioObjectUnknown)
-    // Leaving call mode changes the rate but keeps the device, so the default-output listener misses it.
-    private lazy var rateChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-        self?.scheduleRestart()
-    }
+    private var outputListeners: [PropertyListener] = []
     private var pendingCenter: DispatchWorkItem?
-    // A volume change writes the channels one at a time; centering in between would undo half of it.
-    private lazy var volumeChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-        guard let self, keepBalanceCentered else { return }
-        pendingCenter?.cancel()
-        let work = DispatchWorkItem { centerOutputBalance() }
-        pendingCenter = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
-    }
     private var enabled = true
     private var restartPending = false
     private var measuring = false
@@ -98,22 +86,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func watchOutput() {
-        let rate = addr(kAudioDevicePropertyNominalSampleRate)
-        let volumes = [UInt32(1), 2].map {
-            AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                       mScope: kAudioDevicePropertyScopeOutput, mElement: $0)
+        outputListeners = []
+        guard let output = OutputDevice.current else { return }
+        // Leaving call mode changes the rate but keeps the device, so the default-output listener misses it.
+        outputListeners = [PropertyListener(output.id, addr(kAudioDevicePropertyNominalSampleRate)) { [weak self] in
+            self?.scheduleRestart()
+        }]
+        for channel in [UInt32(1), 2] {
+            let volume = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                    mScope: kAudioDevicePropertyScopeOutput, mElement: channel)
+            outputListeners.append(PropertyListener(output.id, volume) { [weak self] in self?.volumeChanged() })
         }
-        if watchedOutput != kAudioObjectUnknown {
-            var r = rate
-            AudioObjectRemovePropertyListenerBlock(watchedOutput, &r, .main, rateChanged)
-            for var v in volumes { AudioObjectRemovePropertyListenerBlock(watchedOutput, &v, .main, volumeChanged) }
-        }
-        watchedOutput = OutputDevice.current?.id ?? AudioObjectID(kAudioObjectUnknown)
-        guard watchedOutput != kAudioObjectUnknown else { return }
-        var r = rate
-        AudioObjectAddPropertyListenerBlock(watchedOutput, &r, .main, rateChanged)
-        for var v in volumes { AudioObjectAddPropertyListenerBlock(watchedOutput, &v, .main, volumeChanged) }
         if keepBalanceCentered { centerOutputBalance() }
+    }
+
+    /// A volume change writes the channels one at a time; centering in between would undo half of it.
+    private func volumeChanged() {
+        guard keepBalanceCentered else { return }
+        pendingCenter?.cancel()
+        let work = DispatchWorkItem { centerOutputBalance() }
+        pendingCenter = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
     private func enforceBuiltInMic() {
@@ -204,8 +197,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let status: String
         if measuring {
             status = "Measuring…"
-        } else if let engine, engine.isRunning {
-            status = "Spatializing \(targetNames()) → \(engine.deviceName)"
+        } else if let engine, engine.ioRunning {
+            status = bypass ? "Bypassed" : "Spatializing \(targetNames()) → \(engine.deviceName)"
         } else if !enabled {
             status = "Paused"
         } else if targetIDs.isEmpty {
@@ -348,9 +341,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor private func runMeasurement() async {
         guard !measuring else { return }
-        guard let output = OutputDevice.current else {
-            return showError("Measurement failed", SpatializerError(message: "No output device"))
-        }
         measuring = true
         engine?.stop()
         defer {
@@ -382,8 +372,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let progress = showProgress(seconds: 2 + 2 * (passSeconds + 0.5))
             defer { progress.close() }
             try await Task.sleep(for: .seconds(2))  // switching the mode briefly reconfigures the output
+            // Read only now: the AirPods may have connected while the dialog was up.
+            guard let output = OutputDevice.current else { throw SpatializerError(message: "No output device") }
             let fixed = try await recordPass(movie: movie, spatialize: true)
             let off = try await recordPass(movie: movie, spatialize: false)
+            guard OutputDevice.current?.uid == output.uid else {
+                throw SpatializerError(message: "The output changed while measuring. Try again.")
+            }
             let irs = try extractIR(fixed: fixed, off: off)
             try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
             try irs.write(to: irURL(output.uid))

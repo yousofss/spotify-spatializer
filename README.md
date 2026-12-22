@@ -6,7 +6,7 @@ Apple's Spatial Audio (Fixed mode) for Spotify, and any other app, on macOS.
 
 macOS only spatializes audio played through Apple's own media frameworks, so apps like Spotify
 never get Spatialize Stereo. Spatialize measures what Apple's spatializer does on your Mac and
-applies exactly that processing to the apps you choose, in real time.
+applies that processing to the apps you choose, in real time.
 
 ## Requirements
 
@@ -60,12 +60,13 @@ changes and attaches to the target apps whenever they play. The menu has:
 1. Spatialize plays sine sweeps in a short movie through AVPlayer, where macOS applies its real
    spatializer, and records the result with a Core Audio process tap.
 2. The sweeps are deconvolved into the four impulse responses of the render (L→L, L→R, R→L,
-   R→R). They contain everything: the binaural room response, Apple's private tuning stages, and
-   your personal profile.
+   R→R). They include the binaural room response, Apple's tuning, and your personal profile.
 3. The menu bar app taps the target apps, mutes their direct output, convolves the audio with
-   those responses (partitioned FFT, ~21 ms latency), and plays the result.
+   those responses (partitioned FFT, ~21 ms latency), lowers it by 6 dB so loud tracks don't
+   clip, and plays the result.
 
-Because it's Apple's own processing, the result matches Apple's Fixed mode.
+The result closely matches Apple's Fixed mode at the volume you measured at. Impulse responses
+can't capture any processing that changes with the level of the music.
 
 ## Build from source
 
@@ -77,7 +78,7 @@ Produces a universal `build/Spatialize.app`. Pushing a version tag
 (`git tag v1.1.0 && git push origin v1.1.0`) makes GitHub Actions build it and publish a release.
 
 - `Sources/`: menu bar app, convolution engine, and measurement
-- `Tests/`: round-trip check for the IR extraction
+- `Tests/`: checks for the IR extraction, convolution, and limiter
 - `.github/workflows/build.yml`: builds every push, publishes a release for each `v*` tag
 
 ---

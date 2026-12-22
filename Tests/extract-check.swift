@@ -1,8 +1,9 @@
-// Round-trip check for extractIR: synthesize a Fixed pass from known paths and make sure
-// they come back out at the right gain and relative delay.
+// Checks for the DSP. extractIR: synthesize a Fixed pass from known paths and make sure they
+// come back out at the right gain and relative delay. Engine and limiter: see below.
 //
 //   swiftc -O -parse-as-library Sources/Engine.swift Sources/Measure.swift Tests/extract-check.swift -o /tmp/extract-check && /tmp/extract-check
 
+import CoreAudio
 import Foundation
 
 @main struct ExtractCheck {
@@ -32,6 +33,60 @@ import Foundation
             _ = try extractIR(fixed: off, off: off)
             preconditionFailure("an unspatialized pass must be rejected")
         } catch {}
+
+        // Limiter: a 3x overshoot stays under the ceiling, and gain recovers once it's quiet.
+        let rate = 48000
+        var l = (0..<rate).map { i in Float(i < rate / 2 ? 3 : 0.5) * sin(2 * .pi * 1000 * Float(i) / Float(rate)) }
+        var r = l
+        let quiet = l
+        var limiter = Limiter(rate: rate)
+        limiter.process(&l, &r, count: rate)
+        precondition(zip(l, r).allSatisfy { max(abs($0), abs($1)) <= Limiter.ceiling + 1e-6 }, "limiter let a peak through")
+        let tail = (rate - 100)..<rate
+        precondition(tail.allSatisfy { abs(l[$0] - quiet[$0]) < 0.01 }, "limiter gain did not recover")
+
+        try checkEngine()
         print("ok")
+    }
+
+    /// The real-time path must equal direct convolution, one block late, at any buffer size.
+    static func checkEngine() throws {
+        var rng = SystemRandomNumberGenerator()
+        func noise(_ n: Int, _ amp: Float) -> [Float] { (0..<n).map { _ in Float.random(in: -amp...amp, using: &rng) } }
+        let irLen = 2500  // not a multiple of the block size
+        let h = (0..<4).map { _ in noise(irLen, 0.01) }  // LL LR RL RR
+        var data = Data("SIR1".utf8)
+        for v in [UInt32(48000), UInt32(irLen)] { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+        for ir in h { ir.withUnsafeBytes { data.append(contentsOf: $0) } }
+
+        for buffer in [480, 1024] {
+            let engine = try Spatializer(irData: data)
+            engine.reset()
+            let frames = buffer * 20
+            var input = noise(frames * 2, 0.3), output = [Float](repeating: 0, count: frames * 2)
+            input.withUnsafeMutableBufferPointer { i in
+                output.withUnsafeMutableBufferPointer { o in
+                    for start in stride(from: 0, to: frames, by: buffer) {
+                        func list(_ p: UnsafeMutableBufferPointer<Float>) -> AudioBufferList {
+                            AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                                mNumberChannels: 2, mDataByteSize: UInt32(buffer * 8), mData: p.baseAddress! + start * 2))
+                        }
+                        var src = list(i), dst = list(o)
+                        _ = engine.render(&src, &dst)
+                    }
+                }
+            }
+            for t in stride(from: 0, to: frames - Spatializer.block, by: 7) {
+                for c in 0..<2 {
+                    var want: Float = 0
+                    for k in 0...min(irLen - 1, t) {
+                        want += input[2 * (t - k)] * h[c][k] + input[2 * (t - k) + 1] * h[2 + c][k]
+                    }
+                    let got = output[2 * (t + Spatializer.block) + c]
+                    precondition(abs(got - want * Spatializer.headroom) < 1e-4,
+                                 "buffer \(buffer), frame \(t), channel \(c): expected \(want * Spatializer.headroom), got \(got)")
+                }
+            }
+        }
     }
 }

@@ -44,6 +44,38 @@ private func uint32Prop(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector
     return AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &value) == noErr ? value : nil
 }
 
+/// Calls `handler` on the main thread when a property changes, until released. Swift can't
+/// remove block listeners: each call bridges the closure to a new block, so none ever matches.
+/// Create and release on the main thread.
+final class PropertyListener {
+    private static var handlers: [Int: () -> Void] = [:]
+    private static var lastID = 0
+    // The HAL calls this on its own thread, so it gets an ID instead of a pointer that may be gone.
+    private static let proc: AudioObjectPropertyListenerProc = { _, _, _, client in
+        let id = Int(bitPattern: client)
+        DispatchQueue.main.async { PropertyListener.handlers[id]?() }
+        return noErr
+    }
+
+    private let object: AudioObjectID
+    private var address: AudioObjectPropertyAddress
+    private let id: Int
+
+    init(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress, handler: @escaping () -> Void) {
+        Self.lastID += 1
+        id = Self.lastID
+        self.object = object
+        self.address = address
+        Self.handlers[id] = handler
+        AudioObjectAddPropertyListener(object, &self.address, Self.proc, UnsafeMutableRawPointer(bitPattern: id))
+    }
+
+    deinit {
+        AudioObjectRemovePropertyListener(object, &address, Self.proc, UnsafeMutableRawPointer(bitPattern: id))
+        Self.handlers[id] = nil
+    }
+}
+
 struct OutputDevice {
     let id: AudioObjectID
     let uid: String
@@ -96,6 +128,28 @@ func centerOutputBalance() {
     for i in 0..<2 { AudioObjectSetPropertyData(output, &addrs[i], 0, nil, size, &mean) }
 }
 
+/// Catches the peaks that `Spatializer.headroom` leaves above full scale, which would
+/// hard-clip at the device. Stereo-linked, instant attack, 100 ms release.
+struct Limiter {
+    static let ceiling: Float = 0.98
+    private var gain: Float = 1
+    private let release: Float
+
+    init(rate: Int) { release = 1 - exp(-1 / (0.1 * Float(rate))) }
+
+    mutating func reset() { gain = 1 }
+
+    mutating func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
+        for i in 0..<count {
+            gain += (1 - gain) * release
+            let peak = max(abs(l[i]), abs(r[i])) * gain
+            if peak > Self.ceiling { gain *= Self.ceiling / peak }
+            l[i] *= gain
+            r[i] *= gain
+        }
+    }
+}
+
 /// Private aggregate on the default output device with the tap as its input.
 func createTapAggregate(tap: UUID) throws -> (aggregate: AudioObjectID, output: AudioObjectID) {
     guard let output = uint32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice),
@@ -142,6 +196,9 @@ private let ioProc: AudioDeviceIOProc = { _, _, inputData, _, outputData, _, ref
 
 final class Spatializer {
     static let block = 1024
+    /// The IRs add about 5 dB of loudness. Taking 6 dB off keeps loud masters out of the
+    /// limiter and close to the level of bypass.
+    static let headroom: Float = 0.5
     private let B = Spatializer.block
     private let F = 2048
     private let halfF = 1024
@@ -168,6 +225,7 @@ final class Spatializer {
     private let outBlockL: UnsafeMutablePointer<Float>
     private let outBlockR: UnsafeMutablePointer<Float>
     private var head = 0
+    private var limiter: Limiter
 
     private let fifoSize = 1 << 14
     private let fifoMask = (1 << 14) - 1
@@ -184,16 +242,14 @@ final class Spatializer {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregate = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    private var ioRunning = false
+    private(set) var ioRunning = false
     private(set) var tappedProcesses: [AudioObjectID] = []
     private(set) var deviceName = ""
     var isRunning: Bool { procID != nil }
     var bypass = false
     // A running IOProc wakes the CPU ~100 times a second and keeps the output awake, so IO
     // only runs while a target app plays. Until it starts, the tap lets their audio through.
-    private lazy var outputChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-        try? self?.updateIO()
-    }
+    private var listeners: [PropertyListener] = []
 
     static func audioProcesses(bundleIDs: [String]) -> [AudioObjectID] {
         objectIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
@@ -217,6 +273,7 @@ final class Spatializer {
         irLen = Int(irData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) })
         guard irData.count == 12 + 4 * irLen * 4 else { throw SpatializerError(message: "truncated IR file") }
         P = (irLen + B - 1) / B
+        limiter = Limiter(rate: irRate)
         guard let setup = vDSP_create_fftsetup(log2F, FFTRadix(kFFTRadix2)) else {
             throw SpatializerError(message: "FFT setup failed")
         }
@@ -254,8 +311,8 @@ final class Spatializer {
         }
 
         // Calibrate the vDSP scale convention with the normal block pipeline: δ input
-        // through a δ IR must give back δ; the deviation becomes `calNorm` (1 so far,
-        // so `inv` below is unscaled).
+        // through a δ IR must give back δ; `calNorm` corrects the deviation and applies
+        // the headroom (it is 1 so far, so `inv` below is unscaled).
         memset(padded, 0, B * 4)
         padded[0] = 1
         let dRe = alloc(halfF), dIm = alloc(halfF)
@@ -268,7 +325,14 @@ final class Spatializer {
         mac(xr, xi, dRe, dIm, accRe[0], accIm[0])
         inv(accRe[0], accIm[0], outBlockL)
         guard outBlockL[0] != 0 else { throw SpatializerError(message: "engine calibration failed") }
-        calNorm = 1 / outBlockL[0]
+        calNorm = Self.headroom / outBlockL[0]
+    }
+
+    deinit {
+        stop()
+        vDSP_destroy_fftsetup(fft)
+        let buffers = [fftScratch, prevL, prevR, curL, curR, outBlockL, outBlockR, inL, inR, outL, outR]
+        (buffers + xRe + xIm + accRe + accIm + hRe + hIm).forEach { $0.deallocate() }
     }
 
     private func fwd(_ first: UnsafePointer<Float>, _ second: UnsafePointer<Float>,
@@ -338,6 +402,8 @@ final class Spatializer {
         if bypass {
             memcpy(outBlockL, curL, B * 4)
             memcpy(outBlockR, curR, B * 4)
+        } else {
+            limiter.process(outBlockL, outBlockR, count: B)
         }
         for i in 0..<B {
             outL[(outW + i) & fifoMask] = outBlockL[i]
@@ -346,8 +412,8 @@ final class Spatializer {
         outW += B
     }
 
-    fileprivate func render(_ inputData: UnsafePointer<AudioBufferList>,
-                            _ outputData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+    func render(_ inputData: UnsafePointer<AudioBufferList>,
+                _ outputData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
         let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
         let dst = outputData.pointee.mBuffers
         let outFrames = Int(dst.mDataByteSize) / 8
@@ -373,13 +439,12 @@ final class Spatializer {
         return noErr
     }
 
+    /// Stays stopped if none of the apps is registered with the HAL yet.
     func start(bundleIDs: [String]) throws {
         stop()
         do {
             let processes = Self.audioProcesses(bundleIDs: bundleIDs)
-            guard !processes.isEmpty else {
-                throw SpatializerError(message: "no target app is playing audio yet")
-            }
+            guard !processes.isEmpty else { return }
 
             let tapDesc = CATapDescription(stereoMixdownOfProcesses: processes)
             tapDesc.name = "Spatialize"
@@ -418,8 +483,9 @@ final class Spatializer {
             tappedProcesses = processes
             deviceName = stringProp(defaultOut, kAudioObjectPropertyName) ?? "output device"
             // IsRunningOutput sends no notifications; IsRunning does, on both start and stop.
-            var runAddr = addr(kAudioProcessPropertyIsRunning)
-            for p in processes { AudioObjectAddPropertyListenerBlock(p, &runAddr, .main, outputChanged) }
+            listeners = processes.map {
+                PropertyListener($0, addr(kAudioProcessPropertyIsRunning)) { [weak self] in try? self?.updateIO() }
+            }
             try updateIO()
         } catch {
             stop()
@@ -427,20 +493,25 @@ final class Spatializer {
         }
     }
 
+    /// Clears the DSP state so no tail from before a pause plays.
+    func reset() {
+        memset(prevL, 0, B * 4); memset(prevR, 0, B * 4)
+        for c in 0..<2 {
+            memset(xRe[c], 0, P * halfF * 4)
+            memset(xIm[c], 0, P * halfF * 4)
+        }
+        memset(outL, 0, fifoSize * 4); memset(outR, 0, fifoSize * 4)
+        head = 0
+        limiter.reset()
+        inW = 0; inRd = 0
+        outW = B; outRd = 0  // one block of pre-roll silence
+    }
+
     private func updateIO() throws {
         guard let procID else { return }
         let playing = tappedProcesses.contains { uint32Prop($0, kAudioProcessPropertyIsRunningOutput) == 1 }
         if playing, !ioRunning {
-            // Reset DSP state so no tail from before the pause plays
-            memset(prevL, 0, B * 4); memset(prevR, 0, B * 4)
-            for c in 0..<2 {
-                memset(xRe[c], 0, P * halfF * 4)
-                memset(xIm[c], 0, P * halfF * 4)
-            }
-            memset(outL, 0, fifoSize * 4); memset(outR, 0, fifoSize * 4)
-            head = 0
-            inW = 0; inRd = 0
-            outW = B; outRd = 0  // one block of pre-roll silence
+            reset()
             try check(AudioDeviceStart(aggregate, procID), "start device")
             ioRunning = true
         } else if !playing, ioRunning {
@@ -450,8 +521,7 @@ final class Spatializer {
     }
 
     func stop() {
-        var runAddr = addr(kAudioProcessPropertyIsRunning)
-        for p in tappedProcesses { AudioObjectRemovePropertyListenerBlock(p, &runAddr, .main, outputChanged) }
+        listeners = []
         if aggregate != kAudioObjectUnknown {
             if let procID {
                 AudioDeviceStop(aggregate, procID)
