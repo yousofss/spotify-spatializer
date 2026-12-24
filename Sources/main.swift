@@ -7,6 +7,11 @@ import ServiceManagement
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
+    private lazy var switchRow = SwitchRow { [weak self] in self?.toggleEnabled() }
+    private let deviceRow = DeviceRow()
+    private var bypassItem = NSMenuItem()
+    private var highQualityMicItem = NSMenuItem()
+    private var menuRefresh: Timer?
     private var engine: Spatializer?
     private var engineUID: String?  // output device the loaded IRs belong to
     private var engineError: String?
@@ -36,6 +41,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var useBuiltInMic = UserDefaults.standard.object(forKey: "useBuiltInMic") as? Bool ?? true {
         didSet { UserDefaults.standard.set(useBuiltInMic, forKey: "useBuiltInMic") }
     }
+    private let highQualityMic = HighQualityMic(enabled: UserDefaults.standard.bool(forKey: "highQualityMic"))
+    private var replaceExternalInput = false  // the user just turned the high-quality mic on
     private let supportDir = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Spatialize")
@@ -50,6 +57,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "Spatialize")
         statusItem.button?.image = symbol
         menu.delegate = self
+        menu.autoenablesItems = false  // refreshMenu does it, also while the menu is open
         statusItem.menu = menu
 
         loadEngine()
@@ -79,6 +87,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.enforceBuiltInMic()
         }
         enforceBuiltInMic()
+
+        highQualityMic.onStateChange = { [weak self] in self?.highQualityMicChanged() }
+        highQualityMic.onSwitch = { [weak self] in self?.scheduleRestart() }
+        highQualityMic.update()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.highQualityMic.stop()
+            self?.highQualityMic.paused = true
+        }
+        workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.highQualityMic.paused = self.measuring
+        }
 
         let measured = (try? FileManager.default.contentsOfDirectory(atPath: supportDir.path))?.isEmpty == false
             || Bundle.main.url(forResource: "irs", withExtension: "bin") != nil
@@ -110,12 +131,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func enforceBuiltInMic() {
+        // Until high quality is on, using the AirPods mic would start low-quality call mode.
+        guard useBuiltInMic || (highQualityMic.enabled && highQualityMic.state != .on) else { return }
         // The output's format changes when it leaves call mode, so rebuild the graph.
-        if useBuiltInMic, moveDefaultInputOffBluetooth() { scheduleRestart() }
+        if moveDefaultInputOffBluetooth() { scheduleRestart() }
+    }
+
+    private func highQualityMicChanged() {
+        if highQualityMic.state == .on, let input = highQualityMic.inputID {
+            // The mode also comes back after a break, which must not replace a mic picked since.
+            if replaceExternalInput || !defaultInputIsExternal() { setDefaultInput(input) }
+            replaceExternalInput = false
+        } else {
+            enforceBuiltInMic()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         engine?.stop()
+        // Without the mode, the AirPods mic would start low-quality call mode.
+        if highQualityMic.enabled { moveDefaultInputOffBluetooth() }
+        highQualityMic.stop()
     }
 
     // MARK: - engine lifecycle
@@ -142,7 +178,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         guard let url, let data = try? Data(contentsOf: url) else {
-            engineError = "Not measured for \(output.name)"
+            engineError = "Not measured"
             return
         }
         do {
@@ -177,6 +213,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func tick() {
+        highQualityMic.update()
         guard enabled, !restartPending else { return }
         if let engine, engine.isRunning {
             // App relaunches get fresh HAL process objects, and newly started target
@@ -194,38 +231,105 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let status: String
-        if measuring {
-            status = "Measuring…"
-        } else if let engine, engine.ioRunning {
-            status = bypass ? "Bypassed" : "Spatializing \(targetNames()) → \(engine.deviceName)"
-        } else if !enabled {
-            status = "Paused"
-        } else if targetIDs.isEmpty {
-            status = "No target apps selected"
-        } else {
-            status = engineError ?? "Waiting for \(targetNames())…"
+        for row in [switchRow, deviceRow] {
+            let rowItem = NSMenuItem()
+            rowItem.view = row
+            rowItem.isEnabled = false
+            menu.addItem(rowItem)
+            if row === switchRow { menu.addItem(.separator()) }
         }
-        let statusLine = NSMenuItem(title: status, action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
+        let output = OutputDevice.current
+        let unmeasured = output?.isBluetooth == true && output?.uid == engineUID && engine == nil
+        let measureItem = item("Measure Spatial Audio…", #selector(measure))
+        if unmeasured { menu.addItem(measureItem) }
         menu.addItem(.separator())
 
-        let toggle = NSMenuItem(title: enabled ? "Pause" : "Resume",
-                                action: #selector(toggleEnabled), keyEquivalent: "")
-        toggle.target = self
-        menu.addItem(toggle)
-
-        let bypassItem = NSMenuItem(title: "Bypass", action: #selector(toggleBypass), keyEquivalent: "")
-        bypassItem.target = self
-        bypassItem.state = bypass ? .on : .off
-        menu.addItem(bypassItem)
-
-        let reset = NSMenuItem(title: "Reset Audio", action: #selector(resetAudio), keyEquivalent: "")
-        reset.target = self
-        menu.addItem(reset)
-
         let targets = NSMenuItem(title: "Target Apps", action: nil, keyEquivalent: "")
+        targets.submenu = targetAppsMenu()
+        setDetail(targets, targetIDs.isEmpty ? "None" : targetNames())
+        menu.addItem(targets)
+        bypassItem = item("Bypass", #selector(toggleBypass), on: bypass)
+        menu.addItem(bypassItem)
+        highQualityMicItem = item("High-Quality AirPods Mic", #selector(toggleHighQualityMic), on: highQualityMic.enabled)
+        menu.addItem(highQualityMicItem)
+        menu.addItem(item("Use Built-in Mic", #selector(toggleBuiltInMic), on: useBuiltInMic))
+        let options = NSMenuItem(title: "Options", action: nil, keyEquivalent: "")
+        let sub = optionsMenu()
+        if !unmeasured { sub.addItem(measureItem) }
+        options.submenu = sub
+        menu.addItem(options)
+
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit Spatialize", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        refreshMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.refreshMenu() }
+        RunLoop.main.add(timer, forMode: .common)
+        menuRefresh = timer
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuRefresh?.invalidate()
+    }
+
+    /// Updates the parts that can change while the menu is open.
+    private func refreshMenu() {
+        switchRow.show("Spatialize", status())
+        switchRow.isOn = enabled
+        if let output = OutputDevice.current {
+            deviceRow.show(output.name, deviceDetail(output), symbol: deviceSymbol(output),
+                           active: engine?.ioRunning == true && !bypass)
+        } else {
+            deviceRow.show("No Output Device", "", symbol: "speaker.slash.fill", active: false)
+        }
+        bypassItem.isEnabled = enabled
+        setDetail(highQualityMicItem, highQualityMic.enabled ? highQualityMicDetail() : nil)
+    }
+
+    private func status() -> String {
+        if measuring { return "Measuring…" }
+        if !enabled { return "Off" }
+        if targetIDs.isEmpty { return "No target apps" }
+        guard let engine, engine.ioRunning else { return engineError ?? "Waiting for audio" }
+        if bypass { return "Bypassed" }
+        let names = Set(engine.playingBundleIDs).map(displayName).sorted()
+        return "Spatializing \(names.joined(separator: ", "))"
+    }
+
+    private func deviceDetail(_ output: OutputDevice) -> String {
+        guard let rate = streamFormat(output.id, kAudioObjectPropertyScopeOutput)?.mSampleRate else { return "" }
+        let kHz = (rate / 1000).formatted(.number.precision(.fractionLength(0...1)))
+        if output.isBluetooth, rate < 44_100 { return "\(kHz) kHz Call Mode" }
+        guard highQualityMic.state == .on, let input = highQualityMic.inputID else { return "\(kHz) kHz Stereo" }
+        let recording = uint32Prop(input, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
+        return "\(kHz) kHz Stereo · \(recording ? "Mic in Use" : "Mic Ready")"
+    }
+
+    private func deviceSymbol(_ output: OutputDevice) -> String {
+        guard output.isBluetooth else { return "speaker.wave.2.fill" }
+        if output.name.contains("AirPods Max") { return "airpodsmax" }
+        if output.name.contains("AirPods Pro") { return "airpodspro" }
+        return output.name.contains("AirPods") ? "airpods" : "headphones"
+    }
+
+    private func item(_ title: String, _ action: Selector, on: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.state = on ? .on : .off
+        return item
+    }
+
+    private func setDetail(_ item: NSMenuItem, _ text: String?) {
+        if #available(macOS 14.4, *) {
+            if item.subtitle != text { item.subtitle = text }
+        } else {
+            item.badge = text.map { NSMenuItemBadge(string: $0) }
+        }
+    }
+
+    private func targetAppsMenu() -> NSMenu {
         let sub = NSMenu()
         let candidates = Set(Spatializer.runningAudioBundleIDs()).union(targetIDs)
             .filter { $0 != Bundle.main.bundleIdentifier && !$0.hasPrefix("com.apple.audio") }
@@ -233,41 +337,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .map { (id: $0, name: displayName($0)) }
             .sorted { $0.name.lowercased() < $1.name.lowercased() }
         for entry in entries {
-            let item = NSMenuItem(title: entry.name, action: #selector(toggleTarget(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = entry.id
-            item.state = targetIDs.contains(entry.id) ? .on : .off
-            sub.addItem(item)
+            let app = item(entry.name, #selector(toggleTarget(_:)), on: targetIDs.contains(entry.id))
+            app.representedObject = entry.id
+            sub.addItem(app)
         }
         if entries.isEmpty {
-            let none = NSMenuItem(title: "No audio apps detected", action: nil, keyEquivalent: "")
-            none.isEnabled = false
-            sub.addItem(none)
+            sub.addItem(NSMenuItem(title: "No audio apps detected", action: nil, keyEquivalent: ""))
         }
-        targets.submenu = sub
-        menu.addItem(targets)
+        return sub
+    }
 
-        let mic = NSMenuItem(title: "Use Built-in Mic", action: #selector(toggleBuiltInMic), keyEquivalent: "")
-        mic.target = self
-        mic.state = useBuiltInMic ? .on : .off
-        menu.addItem(mic)
-
-        let balance = NSMenuItem(title: "Keep Balance Centered", action: #selector(toggleKeepBalanceCentered), keyEquivalent: "")
-        balance.target = self
-        balance.state = keepBalanceCentered ? .on : .off
-        menu.addItem(balance)
-
-        let measureItem = NSMenuItem(title: "Measure Spatial Audio…", action: #selector(measure), keyEquivalent: "")
-        measureItem.target = self
-        menu.addItem(measureItem)
-
-        menu.addItem(.separator())
-        let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-        let quit = NSMenuItem(title: "Quit Spatialize", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quit)
+    private func optionsMenu() -> NSMenu {
+        let sub = NSMenu()
+        sub.addItem(item("Keep Balance Centered", #selector(toggleKeepBalanceCentered), on: keepBalanceCentered))
+        sub.addItem(item("Launch at Login", #selector(toggleLaunchAtLogin), on: SMAppService.mainApp.status == .enabled))
+        sub.addItem(.separator())
+        sub.addItem(item("Reset Audio", #selector(resetAudio)))
+        return sub
     }
 
     private func displayName(_ bundleID: String) -> String {
@@ -275,8 +361,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? (bundleID == "com.spotify.client" ? "Spotify" : bundleID)
     }
 
+    private func highQualityMicDetail() -> String? {
+        switch highQualityMic.state {
+        case .on, .off: return nil
+        case .switching: return "Switching…"
+        case .waitingForPause: return "Pause audio to start"
+        case .waitingForMic: return "Mic in use"
+        case .blocked: return "Blocked by Bluetooth keyboard or mouse"
+        case .unsupported: return "Not supported"
+        case .failed: return "Couldn't switch"
+        }
+    }
+
     private func targetNames() -> String {
-        targetIDs.map(displayName).joined(separator: ", ")
+        let names = targetIDs.map(displayName)
+        return names.count > 4 ? names.prefix(3).joined(separator: ", ") + ", +\(names.count - 3)" : names.joined(separator: ", ")
     }
 
     @objc private func toggleTarget(_ sender: NSMenuItem) {
@@ -300,6 +399,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             engine?.stop()
         }
+        refreshMenu()
     }
 
     @objc private func resetAudio() {
@@ -310,7 +410,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleBuiltInMic() {
         useBuiltInMic.toggle()
+        if useBuiltInMic { setHighQualityMic(false) }
         resetAudio()
+    }
+
+    @objc private func toggleHighQualityMic() {
+        setHighQualityMic(!highQualityMic.enabled)
+        useBuiltInMic = !highQualityMic.enabled
+        enforceBuiltInMic()
+    }
+
+    private func setHighQualityMic(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "highQualityMic")
+        replaceExternalInput = on
+        highQualityMic.enabled = on
     }
 
     @objc private func toggleBypass() {
@@ -343,8 +456,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !measuring else { return }
         measuring = true
         engine?.stop()
+        highQualityMic.paused = true  // call mode has no Spatial Audio to measure
         defer {
             measuring = false
+            highQualityMic.paused = false
             tryStart()
         }
 
@@ -372,6 +487,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let progress = showProgress(seconds: 2 + 2 * (passSeconds + 0.5))
             defer { progress.close() }
             try await Task.sleep(for: .seconds(2))  // switching the mode briefly reconfigures the output
+            guard highQualityMic.state == .off else {
+                throw SpatializerError(message: "An app is using the AirPods mic. Stop it and try again.")
+            }
             // Read only now: the AirPods may have connected while the dialog was up.
             guard let output = OutputDevice.current else { throw SpatializerError(message: "No output device") }
             let fixed = try await recordPass(movie: movie, spatialize: true)

@@ -20,8 +20,8 @@ func addr(_ sel: AudioObjectPropertySelector,
     AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
 }
 
-private func objectIDs(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
-                       _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
+func objectIDs(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
+               _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
     var a = addr(sel, scope), size: UInt32 = 0
     guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
     var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
@@ -29,7 +29,7 @@ private func objectIDs(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
     return ids
 }
 
-private func stringProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
+func stringProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
     var a = addr(sel), size = UInt32(MemoryLayout<CFString?>.size)
     var value: Unmanaged<CFString>?
     let status = withUnsafeMutablePointer(to: &value) {
@@ -39,7 +39,7 @@ private func stringProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector
     return value?.takeRetainedValue() as String?
 }
 
-private func uint32Prop(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32? {
+func uint32Prop(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32? {
     var a = addr(sel), size = UInt32(MemoryLayout<UInt32>.size), value: UInt32 = 0
     return AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &value) == noErr ? value : nil
 }
@@ -101,12 +101,26 @@ func moveDefaultInputOffBluetooth() -> Bool {
     guard let input = uint32Prop(system, kAudioHardwarePropertyDefaultInputDevice),
           let transport = uint32Prop(input, kAudioDevicePropertyTransportType),
           bluetooth.contains(transport),
-          var builtIn = objectIDs(system, kAudioHardwarePropertyDevices).first(where: {
+          let builtIn = objectIDs(system, kAudioHardwarePropertyDevices).first(where: {
               uint32Prop($0, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeBuiltIn
                   && !objectIDs($0, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).isEmpty
           }) else { return false }
-    var a = addr(kAudioHardwarePropertyDefaultInputDevice)
-    return AudioObjectSetPropertyData(system, &a, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &builtIn) == noErr
+    return setDefaultInput(builtIn)
+}
+
+/// Whether the user picked an input that is neither the built-in mic nor a Bluetooth one.
+func defaultInputIsExternal() -> Bool {
+    let own = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE]
+    guard let input = uint32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice),
+          let transport = uint32Prop(input, kAudioDevicePropertyTransportType) else { return false }
+    return !own.contains(transport)
+}
+
+@discardableResult
+func setDefaultInput(_ device: AudioObjectID) -> Bool {
+    var a = addr(kAudioHardwarePropertyDefaultInputDevice), device = device
+    return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil,
+                                      UInt32(MemoryLayout<AudioObjectID>.size), &device) == noErr
 }
 
 /// macOS drifts the balance of Bluetooth headphones over time, which no graph rebuild undoes.
@@ -151,7 +165,7 @@ struct Limiter {
 }
 
 /// Private aggregate on the default output device with the tap as its input.
-func createTapAggregate(tap: UUID) throws -> (aggregate: AudioObjectID, output: AudioObjectID) {
+func createTapAggregate(tap: UUID) throws -> AudioObjectID {
     guard let output = uint32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice),
           let outUID = stringProp(output, kAudioDevicePropertyDeviceUID) else {
         throw SpatializerError(message: "no output device")
@@ -171,7 +185,7 @@ func createTapAggregate(tap: UUID) throws -> (aggregate: AudioObjectID, output: 
     ]
     var aggregate = AudioObjectID(kAudioObjectUnknown)
     try check(AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggregate), "create aggregate device")
-    return (aggregate, output)
+    return aggregate
 }
 
 func streamFormat(_ dev: AudioObjectID, _ scope: AudioObjectPropertyScope) -> AudioStreamBasicDescription? {
@@ -244,7 +258,6 @@ final class Spatializer {
     private var procID: AudioDeviceIOProcID?
     private(set) var ioRunning = false
     private(set) var tappedProcesses: [AudioObjectID] = []
-    private(set) var deviceName = ""
     var isRunning: Bool { procID != nil }
     var bypass = false
     // A running IOProc wakes the CPU ~100 times a second and keeps the output awake, so IO
@@ -454,8 +467,7 @@ final class Spatializer {
             try check(AudioHardwareCreateProcessTap(tapDesc, &tap), "create process tap")
             tapID = tap
 
-            let (agg, defaultOut) = try createTapAggregate(tap: tapDesc.uuid)
-            aggregate = agg
+            aggregate = try createTapAggregate(tap: tapDesc.uuid)
 
             var frames = UInt32(B)
             var sizeAddr = addr(kAudioDevicePropertyBufferFrameSize)
@@ -469,7 +481,7 @@ final class Spatializer {
                 throw SpatializerError(message: "tap and output sample rates differ")
             }
             guard Int(outFormat.mSampleRate) == irRate else {
-                throw SpatializerError(message: "IRs are \(irRate)Hz but device runs \(Int(outFormat.mSampleRate))Hz")
+                throw SpatializerError(message: "Needs \(irRate / 1000) kHz, output is at \(Int(outFormat.mSampleRate) / 1000) kHz")
             }
             guard outFormat.mChannelsPerFrame == 2, outFormat.mBitsPerChannel == 32 else {
                 throw SpatializerError(message: "output device is not float stereo")
@@ -481,7 +493,6 @@ final class Spatializer {
             procID = pid
 
             tappedProcesses = processes
-            deviceName = stringProp(defaultOut, kAudioObjectPropertyName) ?? "output device"
             // IsRunningOutput sends no notifications; IsRunning does, on both start and stop.
             listeners = processes.map {
                 PropertyListener($0, addr(kAudioProcessPropertyIsRunning)) { [weak self] in try? self?.updateIO() }
@@ -491,6 +502,11 @@ final class Spatializer {
             stop()
             throw error
         }
+    }
+
+    var playingBundleIDs: [String] {
+        tappedProcesses.filter { uint32Prop($0, kAudioProcessPropertyIsRunningOutput) == 1 }
+            .compactMap { stringProp($0, kAudioProcessPropertyBundleID) }
     }
 
     /// Clears the DSP state so no tail from before a pause plays.
@@ -537,6 +553,5 @@ final class Spatializer {
         tapID = AudioObjectID(kAudioObjectUnknown)
         procID = nil
         tappedProcesses = []
-        deviceName = ""
     }
 }

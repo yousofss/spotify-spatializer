@@ -16,7 +16,7 @@ jobs:
 
       - name: Check IR extraction
         run: |
-          swiftc -O -parse-as-library Sources/Engine.swift Sources/Measure.swift Tests/extract-check.swift -o extract-check
+          swiftc -O -parse-as-library Sources/Engine.swift Sources/Measure.swift Sources/HighQualityMic.swift Tests/extract-check.swift -o extract-check
           ./extract-check
 
       - name: Build

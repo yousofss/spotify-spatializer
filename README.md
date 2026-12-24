@@ -37,23 +37,34 @@ macOS updates, or to match a different listening volume.
 
 ## Use
 
-The AirPods icon in the menu bar shows what's being spatialized. Spatialize follows output device
-changes and attaches to the target apps whenever they play. The menu has:
+The AirPods icon in the menu bar opens the menu. The switch at the top turns Spatialize on or off,
+with what it's doing right now underneath. Below it is the current output; its icon lights up
+while its sound is being spatialized. Spatialize follows output device changes and attaches to the
+target apps whenever they play. The menu also has:
 
-- **Pause / Resume**
-- **Bypass**: plays the original sound without a restart, to compare.
-- **Reset Audio**: rebuilds the audio pipeline and centers the output balance if playback sounds
-  off or leans to one side.
 - **Target Apps**: which apps to spatialize (Spotify by default). Skip apps that already get
   Apple's spatialization, like Apple Music or video in Safari and QuickTime, or they're
   processed twice.
+- **Bypass**: plays the original sound without a restart, to compare.
+- **High-Quality AirPods Mic** (off by default): lets you use the AirPods mic while the sound stays
+  in 48 kHz stereo. Needs AirPods Pro 2 or later, or AirPods 4.
+  - It can only start while nothing is playing. Until then the Mac's microphone stays the input.
+  - A connected Bluetooth keyboard, mouse or game controller blocks it.
+  - While it's on, pressing an AirPods stem mutes the mic instead of pausing playback, and bass is
+    slightly lighter.
+  - It pauses while the Mac sleeps or sits unused for 10 minutes, to save the AirPods' battery.
 - **Use Built-in Mic** (on by default): keeps the Mac's microphone as the input, because using
   the AirPods mic drops them into low-quality call mode. Turn it off to take calls on the AirPods.
+
+Under **Options**:
+
 - **Keep Balance Centered** (off by default): centers the balance each time macOS moves it.
   This also undoes a balance you set in Sound settings.
+- **Launch at Login**
+- **Reset Audio**: rebuilds the audio pipeline and centers the output balance if playback sounds
+  off or leans to one side.
 - **Measure Spatial Audio…**: measures the current output. Each pair of headphones keeps its own
   measurement. Outputs that are not measured, like the Mac speakers, play unprocessed.
-- **Launch at Login**
 
 ## How it works
 
@@ -68,6 +79,10 @@ changes and attaches to the target apps whenever they play. The menu has:
 The result closely matches Apple's Fixed mode at the volume you measured at. Impulse responses
 can't capture any processing that changes with the level of the music.
 
+High-Quality AirPods Mic asks macOS's Bluetooth driver for Stereo HFP, a call profile it supports
+but doesn't pick by itself. [Airband](https://tangled.org/kaeden.codes/airband) by Kaeden Murphy
+(MIT) worked out how.
+
 ## Build from source
 
 ```
@@ -77,8 +92,8 @@ can't capture any processing that changes with the level of the music.
 Produces a universal `build/Spatialize.app`. Pushing a version tag
 (`git tag v1.1.0 && git push origin v1.1.0`) makes GitHub Actions build it and publish a release.
 
-- `Sources/`: menu bar app, convolution engine, and measurement
-- `Tests/`: checks for the IR extraction, convolution, and limiter
+- `Sources/`: menu bar app, convolution engine, measurement, and mic mode
+- `Tests/`: checks for the IR extraction, convolution, limiter, and mic mode
 - `.github/workflows/build.yml`: builds every push, publishes a release for each `v*` tag
 
 ---

@@ -46,7 +46,32 @@ import Foundation
         precondition(tail.allSatisfy { abs(l[$0] - quiet[$0]) < 0.01 }, "limiter gain did not recover")
 
         try checkEngine()
+        checkHighQualityMic()
         print("ok")
+    }
+
+    static func checkHighQualityMic() {
+        typealias Headset = HighQualityMic.Headset
+        func expect(_ step: HighQualityMic.Step, _ headset: Headset, wanted: Bool = true, engaged: Bool = false,
+                    attempts: Int = 0, canRelease: Bool = true, line: Int = #line) {
+            let got = HighQualityMic.next(wanted: wanted, engaged: engaged, attempts: attempts, canRelease: canRelease, headset)
+            precondition(got == step, "line \(line): expected \(step), got \(got)")
+        }
+        expect(.engage, Headset())
+        expect(.settle(.on), Headset(inCallMode: true, playing: true, recording: true), engaged: true)
+        expect(.settle(.waitingForPause), Headset(playing: true))
+        // An app got the mic first: 24 kHz until it stops, then start over.
+        expect(.settle(.waitingForMic), Headset(inCallMode: true, rate: 24_000, recording: true))
+        expect(.release, Headset(inCallMode: true, rate: 24_000), engaged: true)
+        expect(.release, Headset(inCallMode: true, rate: 24_000, playing: true), engaged: true)
+        expect(.settle(.failed), Headset(inCallMode: true, playing: true), wanted: false, engaged: true, canRelease: false)
+        expect(.settle(.failed), Headset(), attempts: 3)
+        expect(.settle(.unsupported), Headset(supported: false))
+        expect(.settle(.blocked), Headset(allowed: false))
+        expect(.release, Headset(allowed: false, inCallMode: true, rate: 24_000), engaged: true)
+        expect(.release, Headset(inCallMode: true, playing: true), wanted: false, engaged: true)
+        expect(.settle(.waitingForMic), Headset(inCallMode: true, recording: true), wanted: false, engaged: true)
+        expect(.settle(.off), Headset(inCallMode: true, rate: 24_000), wanted: false)
     }
 
     /// The real-time path must equal direct convolution, one block late, at any buffer size.

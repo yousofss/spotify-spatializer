@@ -193,7 +193,7 @@ final class ProcessRecorder: @unchecked Sendable {
             desc.isPrivate = true
             desc.muteBehavior = .mutedWhenTapped
             try check(AudioHardwareCreateProcessTap(desc, &tap), "create process tap")
-            aggregate = try createTapAggregate(tap: desc.uuid).aggregate
+            aggregate = try createTapAggregate(tap: desc.uuid)
 
             guard let fmt = streamFormat(aggregate, kAudioObjectPropertyScopeInput),
                   fmt.mChannelsPerFrame == 2, fmt.mBitsPerChannel == 32 else {
